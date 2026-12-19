@@ -1,0 +1,21 @@
+# generated / local
+*.local.ini
+bench/prompts/req_l8.json
+bench/prompts/ppl_text.txt
+bench/results/
+results/
+*.log
+*.csv
+# models and binaries
+*.gguf
+*.exe
+*.dll
+*.so
+*.zip
+*.tar.gz
+# secrets never belong here
+secrets/
+.env
+*.key
+*.pem
+__pycache__/
