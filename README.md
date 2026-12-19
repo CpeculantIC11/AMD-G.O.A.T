@@ -43,11 +43,11 @@ tokens, 37 vs 50 parts in the final model). Only the speeds (t/s) compare direct
 
 Measured step by step on the L8 server request (78k prompt):
 
-| step | build | L8 step |
-|---|---|---:|
-| prebuilt ROCm (lemonade b13219) | | 175.0 s |
-| + native CPU code (`GGML_NATIVE=ON`), same commit b13219 | | 166.1 s (−5%) |
-| + newer llama.cpp b13502 | | **128.6 s** (−23% more) |
+| step | L8 step |
+|---|---:|
+| prebuilt ROCm (lemonade b13219) | 175.0 s |
+| + native CPU code (`GGML_NATIVE=ON`), same commit b13219 | 166.1 s (−5%) |
+| + newer llama.cpp b13502 | **128.6 s** (−23% more) |
 
 1. **Newer llama.cpp (b13502): the main win on the server.** Prompt reading is 35–60% faster than b13219 on this card
    (server 631.6 → 861.1 t/s, `llama-bench` at 64k depth 610 → 976 t/s).
@@ -73,8 +73,8 @@ All tables, including the Windows vs Linux comparison, perplexity and what made 
    build\windows\build_native.bat llama.cpp build-b13502 llama-b13502-native
    ```
    (Linux: `build/linux/build_native.sh llama.cpp build-native` — **not tested yet**, only the Windows script was run as published here.) Then check that `llama-bench -v` shows `AVX2 = 1 | FMA = 1`.
-3. **Get the model.** LuceQwen4-35B-Fast, a fine-tune of Qwen4-35B-A3B; the quantization (UD-Q4_K_XL) is by
-   [Unsloth](https://huggingface.co/unsloth) (the `repo_url` in the GGUF metadata). License: Apache 2.0 (from the GGUF metadata).
+3. **Get the model.** [Lucebox/LuceQwen4-35B-Fast-GGUF](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF)
+   on Hugging Face (based on Qwen/Qwen4-35B-A3B). License: Apache 2.0, as stated on the model page.
    You need the two `LuceQwen4-35B-Fast` UD-Q4_K_XL `.gguf` parts and
    `mmproj-Qwen4-35B-A3B-Q8_0.gguf`. Put them in `MODELS_DIR/luce/` and `MODELS_DIR/qwen4/`.
 4. **Run the server** with the L8 preset:

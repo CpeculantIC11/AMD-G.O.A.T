@@ -19,7 +19,7 @@ Raw logs are not published. The commands below reproduce the runs.
 
 ## Model and settings
 
-- **Model.** LuceQwen4-35B-Fast, `UD-Q4_K_XL`, 2 GGUF shards. It is a Qwen4-35B-A3B MoE, quantized by Unsloth.
+- **Model.** LuceQwen4-35B-Fast, `UD-Q4_K_XL`, 2 GGUF shards. It is a Qwen4-35B-A3B MoE ([model page](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF), Apache 2.0).
 - **Vision projector.** `mmproj-Qwen4-35B-A3B-Q8_0.gguf`, loaded in the server runs.
 - **Bench settings.** `llama-bench -ncmoe 30 -fa 1 -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 -t 6 -lm dio -p 2048 -n 128 -d 65536 -r 2`
   - pp is prompt reading speed and tg is generation speed, both measured at a depth of 64k tokens.

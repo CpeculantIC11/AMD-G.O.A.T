@@ -8,8 +8,7 @@ This repo only holds scripts, settings and measurements. The work underneath is 
 | [lemonade-sdk/llamacpp-rocm](https://github.com/lemonade-sdk/llamacpp-rocm) | the prebuilt ROCm build we compared against; our cmake flags start from their workflow | MIT |
 | [ROCm / TheRock](https://github.com/ROCm/TheRock) (AMD) | HIP runtime, compiler (clang), rocBLAS, hipBLAS/hipBLASLt for gfx103X | open-source, several licenses (see the ROCm distribution) |
 | Qwen4-35B-A3B (Qwen team) | base model | Apache-2.0 |
-| LuceQwen4-35B-Fast | the model measured here (fine-tune of Qwen4-35B-A3B) | see its model card |
-| [Unsloth](https://huggingface.co/unsloth) | UD-Q4_K_XL quantization and imatrix of the model files | see the model card |
+| [Lucebox/LuceQwen4-35B-Fast-GGUF](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF) | the model measured here (based on Qwen4-35B-A3B) | Apache-2.0 (per the model page) |
 | Microsoft Visual Studio 2022 Build Tools, Windows SDK | host compiler and libraries on Windows | Microsoft license terms |
 | CMake, Ninja | build system | BSD-3-Clause, Apache-2.0 |
 
