@@ -2,8 +2,8 @@
 
 Prebuilt ROCm packages of llama.cpp (official releases, lemonade-sdk/llamacpp-rocm) are built with
 `GGML_NATIVE=OFF`. Their `ggml-cpu` has no AVX2, FMA, F16C or BMI2. With a 35B MoE model on a 16 GB card,
-part of the experts runs on the CPU, so that CPU code matters. A native build makes generation 40% faster
-at the same commit. See [docs/benchmarks.md](../docs/benchmarks.md).
+part of the experts runs on the CPU, so that CPU code matters. In `llama-bench` a native build makes generation 40% faster
+at the same commit (on a full server request the step is only 5% shorter). See [docs/benchmarks.md](../docs/benchmarks.md).
 
 ## Versions used
 

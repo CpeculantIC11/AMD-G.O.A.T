@@ -13,7 +13,8 @@ Raw logs are not published. The commands below reproduce the runs.
 | RAM | 32 GB DDR4-3600 |
 | OS | Windows 11 Pro (main numbers); Ubuntu 24.04 for the OS comparison |
 | GPU driver (Windows) | AMD Adrenalin, driver 32.0.21045.35002 |
-| Adrenalin tuning | max frequency 85%, voltage 95%, power limit −6% |
+| Adrenalin tuning | max frequency 85%, voltage 95%, power limit −6% (card limited because of a 650 W PSU; an unlimited card may be faster) |
+| Resizable BAR | off |
 | Linux limits | 2026 MHz max clock (85% of 2384), −55 mV, 255 W, governor `performance` |
 
 ## Model and settings
@@ -55,7 +56,7 @@ Runs went in the order A1, B, A2, C. A1 and A2 are the same build, run before an
 | A2 | lemonade b13219 | 610.40 ± 0.79 | 15.38 ± 0.15 | 35.8 s |
 | C | **native b13502** (`fc811bad2`) | **976.43** ± 0.30 | 21.33 ± 0.07 | **25.5 s** |
 
-- **Native vs lemonade, same commit.** Generation is +40%. The lemonade `ggml-cpu.dll` reports all CPU features
+- **Native vs lemonade, same commit.** Generation is +40% in `llama-bench` at 64k depth (15.38 → 21.42 t/s, runs A2 and B). On the real L8 server request the gain is smaller (section 3: 175.0 → 166.1 s, −5%). The lemonade `ggml-cpu.dll` reports all CPU features
   as 0, while the native one has SSE3/SSSE3/AVX/AVX2/F16C/FMA/BMI2 = 1. The experts of 30 layers run on that CPU code.
 - **b13502 vs b13219.** Prompt reading is +60% and generation is the same.
 

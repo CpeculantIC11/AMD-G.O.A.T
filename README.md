@@ -16,6 +16,7 @@ the scripts used to measure it, and all the measured numbers.
 | CPU | AMD Ryzen 5 5600 (6 cores) |
 | RAM | 32 GB DDR4-3600 |
 | OS | Windows 11 (Linux tested too: same speed with the same build) |
+| Power / tuning | **The card is deliberately limited** in AMD Adrenalin: max frequency 85%, voltage 95%, power limit −6%, because of a 650 W PSU. Resizable BAR is off. An unlimited card may be faster. |
 
 ## Main numbers
 
@@ -30,17 +31,30 @@ a 78k-token prompt and about 2,500 generated tokens, on llama-server.
 
 **Stock → this repo: 3.7× faster. Prebuilt ROCm → native build: L8 step 175.0 → 128.6 s.**
 
-| A real agent session ("rover" task) | read | generate |
-|---|---:|---:|
-| lemonade b13219 | 297 t/s | 15.4 t/s |
-| **native b13502** | **655 t/s** | **30.6 t/s** |
+| A real agent session ("rover" task) | read | generate | session time | tokens generated |
+|---|---:|---:|---:|---:|
+| lemonade b13219 | 297 t/s | 15.4 t/s | 23m42s | 12.9k |
+| **native b13502** | **655 t/s** | **30.6 t/s** | **7m35s** | 8.8k |
+
+Not all of the time gain is from the build: in the second run the model took a shorter path (8.8k vs 12.9k output
+tokens, 37 vs 50 parts in the final model). Only the speeds (t/s) compare directly.
 
 ### Why it is faster
 
-1. **Native CPU code.** Prebuilt ROCm packages are compiled with `GGML_NATIVE=OFF`, so their CPU backend has no
-   AVX2/FMA. Here 30 layers of experts run on the CPU. Building with `GGML_NATIVE=ON` gives +40% generation
-   at the same commit, with the same answers and the same perplexity.
-2. **Newer llama.cpp.** b13502 reads prompts 35–60% faster than b13219 on this card (server and bench).
+Measured step by step on the L8 server request (78k prompt):
+
+| step | build | L8 step |
+|---|---|---:|
+| prebuilt ROCm (lemonade b13219) | | 175.0 s |
+| + native CPU code (`GGML_NATIVE=ON`), same commit b13219 | | 166.1 s (−5%) |
+| + newer llama.cpp b13502 | | **128.6 s** (−23% more) |
+
+1. **Newer llama.cpp (b13502): the main win on the server.** Prompt reading is 35–60% faster than b13219 on this card
+   (server 631.6 → 861.1 t/s, `llama-bench` at 64k depth 610 → 976 t/s).
+2. **Native CPU code.** Prebuilt ROCm packages are compiled with `GGML_NATIVE=OFF`, so their CPU backend has no
+   AVX2/FMA, and 30 layers of experts run on the CPU. In `llama-bench` (64k depth, same commit) generation is
+   +40% (15.38 → 21.42 t/s). On the real L8 request the gain is smaller (52.7 → 58.9 t/s generation, step −5%),
+   because most of the step is prompt reading. Same answers, same perplexity.
 3. **Preset L8.** It sets the expert split (`-ncmoe 30`), direct-I/O loading, a q8_0 KV cache, and MTP + n-gram speculative drafts.
 
 All tables, including the Windows vs Linux comparison, perplexity and what made things slower, are in
@@ -49,8 +63,8 @@ All tables, including the Windows vs Linux comparison, perplexity and what made 
 ## Reproduce in 5 steps
 
 1. **Install the tools.**
-   - Windows: VS 2022 Build Tools (C++, MSVC 14.44), cmake, ninja, and the ROCm nightly
-     TheRock ROCm 10.4.0a20261212 for gfx103X (see `build/README.md`).
+   - Windows: VS 2022 Build Tools (C++, MSVC 14.44), cmake, ninja, and ROCm 10.4.0a20261212 for gfx103X
+     (TheRock **nightly build, not an official AMD release**; see `build/README.md`).
    - Linux: `build-essential cmake ninja-build git` and the same ROCm version.
 
    See [build/README.md](build/README.md).
@@ -58,8 +72,10 @@ All tables, including the Windows vs Linux comparison, perplexity and what made 
    ```bat
    build\windows\build_native.bat llama.cpp build-b13502 llama-b13502-native
    ```
-   (Linux: `build/linux/build_native.sh llama.cpp build-native`.) Then check that `llama-bench -v` shows `AVX2 = 1 | FMA = 1`.
-3. **Get the model.** You need the two `LuceQwen4-35B-Fast` UD-Q4_K_XL `.gguf` parts and
+   (Linux: `build/linux/build_native.sh llama.cpp build-native` — **not tested yet**, only the Windows script was run as published here.) Then check that `llama-bench -v` shows `AVX2 = 1 | FMA = 1`.
+3. **Get the model.** LuceQwen4-35B-Fast, a fine-tune of Qwen4-35B-A3B; the quantization (UD-Q4_K_XL) is by
+   [Unsloth](https://huggingface.co/unsloth) (the `repo_url` in the GGUF metadata). License: Apache 2.0 (from the GGUF metadata).
+   You need the two `LuceQwen4-35B-Fast` UD-Q4_K_XL `.gguf` parts and
    `mmproj-Qwen4-35B-A3B-Q8_0.gguf`. Put them in `MODELS_DIR/luce/` and `MODELS_DIR/qwen4/`.
 4. **Run the server** with the L8 preset:
    ```powershell
