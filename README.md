@@ -10,9 +10,15 @@ the scripts used to measure it, and all the measured numbers.
 
 ## v0.2.0 · File rewriting on RX 6800 XT
 
+[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/AMD-GOAT-v0.2.0-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/SHA256SUMS.txt)
+
+Extract the ZIP, supply the two model shards and projector, then double-click **Start-Rewrite.cmd**. The local endpoint is `http://127.0.0.1:8080/v1`. The ZIP contains the server and ROCm runtime. Model weights are separate.
+
 The [optional rewrite preset](configs/luce_rewrite.ini) averaged **110.17 s** on the cold L8 file edit, with **1016.59 prompt tokens/s** and **74.89 generated tokens/s**. On the same machine the single n-gram control took 115.17 s. Both generated the same text. These numbers describe editing a file already in the prompt. Writing new code is a separate workload.
 
-The historical v0.1.0 result was 128.6 s with GPU limits. We replaced the PSU and restored factory GPU settings before the new series. The equal-weight index of prompt and generation rates rose **15.51%** against that historical run. On the same hardware it rose **6.08%** versus the single n-gram control. The original L8 preset remains available.
+The historical v0.1.0 result was 128.6 s with GPU limits. We replaced the PSU and restored factory GPU settings before the new series. The historical 15.51% index change includes hardware and cooling changes. It cannot predict a software upgrade on a stock GPU. On the same hardware it rose **6.08%** versus the single n-gram control. The original L8 preset remains available.
+
+**v0.2.0 reference for future tests** — upgraded PSU, factory GPU settings, side panel removed. The packaged server reproduced the same L8 output in 120.45 s during ZIP compression and 119.93 s on a separate run (946.93 prompt tok/s and 66.69 output tok/s). The earlier three-run development result was faster. The cause remains unknown. Rerun the published ZIP alongside each candidate on the same hardware.
 
 See [measurements, caveats and reproduction](docs/rewrite.md) for the three pairs, build patch and stability results.
 
