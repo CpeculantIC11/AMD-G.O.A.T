@@ -8,7 +8,15 @@ the scripts used to measure it, and all the measured numbers.
 
 **Not affiliated with AMD.** "AMD" and "Radeon" are trademarks of Advanced Micro Devices, Inc.
 
-## Hardware
+## v0.2.0 · File rewriting on RX 6800 XT
+
+The [optional rewrite preset](configs/luce_rewrite.ini) averaged **110.17 s** on the cold L8 file edit, with **1016.59 prompt tokens/s** and **74.89 generated tokens/s**. On the same machine the single n-gram control took 115.17 s. Both generated the same text. These numbers describe editing a file already in the prompt. Writing new code is a separate workload.
+
+The historical v0.1.0 result was 128.6 s with GPU limits. We replaced the PSU and restored factory GPU settings before the new series. The equal-weight index of prompt and generation rates rose **15.51%** against that historical run. On the same hardware it rose **6.08%** versus the single n-gram control. The original L8 preset remains available.
+
+See [measurements, caveats and reproduction](docs/rewrite.md) for the three pairs, build patch and stability results.
+
+## Original v0.1.0 hardware
 
 | | |
 |---|---|
@@ -18,7 +26,7 @@ the scripts used to measure it, and all the measured numbers.
 | OS | Windows 11 (Linux tested too: same speed with the same build) |
 | Power / tuning | **The card is deliberately limited** in AMD Adrenalin: max frequency 85%, voltage 95%, power limit −6%, because of a 650 W PSU. Resizable BAR is off. An unlimited card may be faster. |
 
-## Main numbers
+## Original v0.1.0 numbers
 
 The model is LuceQwen4-35B-Fast `UD-Q4_K_XL` (a Qwen4-35B-A3B MoE). The test is one agent step:
 a 78k-token prompt and about 2,500 generated tokens, on llama-server.
@@ -60,7 +68,7 @@ Measured step by step on the L8 server request (78k prompt):
 All tables, including the Windows vs Linux comparison, perplexity and what made things slower, are in
 [docs/benchmarks.md](docs/benchmarks.md).
 
-## Reproduce in 5 steps
+## Reproduce v0.1.0 in 5 steps
 
 1. **Install the tools.**
    - Windows: VS 2022 Build Tools (C++, MSVC 14.44), cmake, ninja, and ROCm 10.4.0a20261212 for gfx103X

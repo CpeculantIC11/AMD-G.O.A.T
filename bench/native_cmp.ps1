@@ -7,9 +7,11 @@
 # One llama process at a time. The script runs the binaries from -BuildDir, so only that build's DLLs load;
 # the loaded modules are written to the log so you can check it.
 param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$BuildDir,
-      [Parameter(Mandatory)][ValidateSet('bench','server')][string]$Mode, [string]$Extra = '',
+      [Parameter(Mandatory)][ValidateSet('bench','server')][string]$Mode, [string]$Extra = '', [switch]$Rewrite, [switch]$RewriteControl,
       [string]$Req = (Join-Path $PSScriptRoot 'prompts\req_l8.json'), [string]$OutDir = (Join-Path $PSScriptRoot 'results'))
 $ErrorActionPreference = 'Stop'
+if ($Rewrite -and $RewriteControl) { throw 'Choose one rewrite profile' }
+if (($Rewrite -or $RewriteControl) -and $Mode -ne 'server') { throw 'Rewrite profiles require server mode' }
 if (-not $env:MODELS_DIR) { throw 'Set $env:MODELS_DIR' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
@@ -47,6 +49,18 @@ if ($Mode -eq 'bench') {
              '--reasoning-budget', '3000', '--reasoning-budget-message', "`"$msg`"",
              '--spec-type', 'draft-mtp,ngram-mod', '--spec-draft-n-max', '2', '-ctkd', 'q8_0', '-ctvd', 'q8_0',
              '--host', '127.0.0.1', '--port', "$port")
+  if ($Rewrite -or $RewriteControl) {
+    $settings = @{'-ncmoe'='28'; '-cram'='0'; '-ctxcp'='0'; '--spec-type'='ngram-mod'}
+    if ($Rewrite) {
+      $settings['--spec-type'] = 'ngram-simple,ngram-mod'
+      $args_ += @('--spec-ngram-simple-size-n','24','--spec-ngram-simple-size-m','64')
+    }
+    foreach ($flag in $settings.Keys) {
+      $idx = [array]::IndexOf($args_, $flag)
+      if ($idx -lt 0) { throw "missing $flag" }
+      $args_[$idx+1] = $settings[$flag]
+    }
+  }
   if ($Extra) { $args_ += $Extra.Split(' ') }
   "cmd: llama-server $($args_ -join ' ')" | Out-File $log -Append -Encoding utf8
   $p = Start-Process .\llama-server.exe -ArgumentList $args_ -NoNewWindow -PassThru `

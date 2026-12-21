@@ -1,0 +1,191 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "speculative.h"
+ 
+ #include "common.h"
+@@ -1984,6 +1985,17 @@
+ 
+     common_batch batch;
+ 
++    // Opt-in local experiment. Never change verification or the configured upper limit.
++    struct draft_window {
++        int64_t start = 0;
++        double rate = 0;
++        int cap = 4;
++        int streak = 0;
++        int offered = 0;
++        int rounds = 0;
++    };
++    std::vector<draft_window> windows;
++    bool adaptive = false;
+     std::vector<common_sampler_ptr> smpls;
+ 
+     std::vector<common_params_sampling> smpls_cfg;
+@@ -2049,6 +2061,9 @@
+ 
+         batch = common_batch(ctx_dft);
+ 
++        windows.resize(n_seq);
++        const char * option = std::getenv("GOAT_ADAPTIVE_MTP");
++        adaptive = option && std::string(option) == "1" && this->params.n_min <= 3 && this->params.n_max >= 4;
+         smpls.resize(n_seq);
+         for (auto & s : smpls) {
+             common_params_sampling sparams;
+@@ -2132,6 +2147,7 @@
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        windows.at(seq_id) = draft_window{};
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
+@@ -2315,6 +2331,7 @@
+                 continue;
+             }
+ 
++            if (adaptive) { windows[seq_id].start = ggml_time_us(); }
+             n_drafting++;
+             drafting[seq_id] = true;
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+@@ -2412,7 +2429,10 @@
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                auto & w = windows[seq_id];
++                w.offered = (int) result.size();
++                const int limit = adaptive ? std::min<int>(params.n_max, w.cap) : params.n_max;
++                if (limit <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2465,11 +2485,34 @@
+         }
+     }
+ 
+-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+ 
++        auto & w = windows[seq_id];
++        if (adaptive && !is_other && w.offered > 0) {
++            // Use elapsed draft plus verification cost and a smoothed reference rate.
++            const double elapsed = double(ggml_time_us() - w.start);
++            const double rate = 1e6 * (1 + n_accepted) / std::max(1.0, elapsed);
++            if (w.rate == 0) { w.rate = rate; }
++            if (n_accepted < 2 || rate < 0.70 * w.rate) {
++                w.cap = std::max(3, w.cap - 1);
++                w.streak = 0;
++            } else if (n_accepted == w.offered && rate >= w.rate * 0.95) {
++                if (++w.streak >= (w.cap < 4 ? 1 : 4)) {
++                    w.cap = std::min<int>(params.n_max, w.cap + 1);
++                    w.streak = 0;
++                }
++            } else {
++                w.streak = 0;
++            }
++            w.rate += (rate - w.rate) / 16.0;
++            if ((w.rounds++ % 50) == 0) {
++                LOG_INF("GOAT adaptive MTP: accepted %d/%d, next %d\n", (int) n_accepted, w.offered, w.cap);
++            }
++        }
++        w.offered = 0;
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+diff --git a/ggml/src/ggml-cuda/mmq-config-rdna2.cuh b/ggml/src/ggml-cuda/mmq-config-rdna2.cuh
+--- a/ggml/src/ggml-cuda/mmq-config-rdna2.cuh
++++ b/ggml/src/ggml-cuda/mmq-config-rdna2.cuh
+@@ -125,6 +125,7 @@
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, true);
++    CASE(GGML_TYPE_Q5_K, 256, 2, 128,  128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
+@@ -132,11 +133,16 @@
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  48, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q5_K, 256, 2, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q5_K, 256, 2, 128,  80, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q5_K, 256, 2, 128,  96, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q5_K, 256, 2, 128,  112, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q5_K, 256, 2, 128,  128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, false, false);
+ 
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, true);
++    CASE(GGML_TYPE_Q6_K, 256, 2, 128,  128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, true);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
+@@ -144,6 +150,10 @@
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  48, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
+     CASE(GGML_TYPE_Q6_K, 256, 2, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q6_K, 256, 2, 128,  80, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q6_K, 256, 2, 128,  96, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q6_K, 256, 2, 128,  112, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
++    CASE(GGML_TYPE_Q6_K, 256, 2, 128,  128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
+ 
+ // ---------------------------------------------------------------------------------------------
+ 
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "llama-mmap.h"
+ 
+ #include "llama-impl.h"
+@@ -1088,6 +1089,43 @@
+     }
+ 
+     const size_t page = (size_t) page_size;
++#if defined(_WIN32)
++    // Optional 8-way recent-page filter for hints only. Actual tensor reads are unchanged.
++    static const bool filter_hints = [] {
++        const char * opt = std::getenv("GOAT_PLE_LRU");
++        return opt && opt[0] == '1' && !opt[1];
++    }();
++    if (filter_hints) {
++        static const int ways = std::getenv("GOAT_WAYS") ? std::atoi(std::getenv("GOAT_WAYS")) : 8;
++        const unsigned limit = ways == 4 ? 4 : ways == 16 ? 16 : 8;
++        struct hint_set { uintptr_t keys[16] = {}; };
++        static thread_local std::vector<hint_set> sets(4096);
++        static thread_local uint64_t hits = 0, calls = 0, total = 0;
++        const size_t before = mr.size();
++        mr.erase(std::remove_if(mr.begin(), mr.end(), [&](const llama_memory_range & range) {
++            const uintptr_t addr = (uintptr_t) range.addr;
++            if (!addr || !range.size || range.size > page || addr % page + range.size > page) {
++                return false;
++            }
++            const uintptr_t key = addr / page;
++            auto & set = sets[(key ^ (key >> 12)) & 4095];
++            unsigned pos = 0;
++            while (pos < limit && set.keys[pos] != key) { ++pos; }
++            const bool seen = pos < limit;
++            if (!seen) { pos = limit-1; }
++            for (; pos; --pos) { set.keys[pos] = set.keys[pos-1]; }
++            set.keys[0] = key;
++            return seen;
++        }), mr.end());
++        total += before;
++        hits += before - mr.size();
++        if (++calls == 1 || calls % 100 == 0) {
++            LLAMA_LOG_INFO("GOAT hints: %llu/%llu skipped at %llu calls\n",
++                (unsigned long long) hits, (unsigned long long) total, (unsigned long long) calls);
++        }
++        if (mr.empty()) { return; }
++    }
++#endif
+     std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
+         return (uintptr_t) a.addr < (uintptr_t) b.addr;
+     });
