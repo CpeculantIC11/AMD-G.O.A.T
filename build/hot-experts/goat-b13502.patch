@@ -1,0 +1,1068 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1283,6 +1283,8 @@
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    struct ggml_backend_sched_ring * ring; // see ggml_backend_sched_ring_begin
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -2373,8 +2375,167 @@
+     }
+ }
+ 
+-static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
++// diagnostics (GGML_SCHED_PROF=1): where the time of the graphs with many CPU splits goes
++struct ggml_sched_prof {
++    bool on = getenv("GGML_SCHED_PROF") != NULL;
++    int64_t cur[5] = {}; // inputs of CPU splits, inputs of GPU splits, compute of CPU splits, launch of GPU splits, sync before splits
++    int64_t sum[6] = {};
++    int n = 0, n_cpu = 0, n_split = 0;
++};
++static ggml_sched_prof g_prof;
++
++// the host weights of the next splits are uploaded to a ring of buffers on a separate stream while the current split computes
++// GGML_SCHED_WEIGHT_RING: number of buffers, 0 to disable
++// whole weights are uploaded, without the copy callback, so it is only for batches that use most experts and not for the MoE cache
++#define GGML_SCHED_RING_MAX 8
++#define GGML_SCHED_RING_MIN_BATCH 512
++
++struct ggml_backend_sched_ring_item {
++    int split_id;
++    struct ggml_tensor * src;
++    struct ggml_tensor * cpy;
++    void * data;                  // the original allocation of cpy, restored after the graph
++    ggml_backend_buffer_t buffer;
++};
++
++struct ggml_backend_sched_ring {
++    int  n_slots;
++    bool failed;
++    int  backend_id;
++    size_t slot_size;
++    ggml_backend_t        backend; // second backend of the same device, has its own stream
++    ggml_backend_buffer_t buffer;
++    ggml_backend_event_t  ready[GGML_SCHED_RING_MAX]; // upload finished
++    ggml_backend_event_t  done [GGML_SCHED_RING_MAX]; // split that reads the slot finished
++    std::vector<ggml_backend_sched_ring_item> items;
++    size_t n_issued;
++    size_t n_consumed;
++};
++
++static void ggml_backend_sched_ring_free(struct ggml_backend_sched_ring * ring) {
++    if (ring == NULL) {
++        return;
++    }
++    if (ring->backend != NULL) {
++        ggml_backend_synchronize(ring->backend);
++    }
++    for (int i = 0; i < GGML_SCHED_RING_MAX; i++) {
++        if (ring->ready[i] != NULL) { ggml_backend_event_free(ring->ready[i]); }
++        if (ring->done[i]  != NULL) { ggml_backend_event_free(ring->done[i]);  }
++    }
++    if (ring->buffer  != NULL) { ggml_backend_buffer_free(ring->buffer); }
++    if (ring->backend != NULL) { ggml_backend_free(ring->backend); }
++    delete ring;
++}
++
++static void ggml_backend_sched_ring_issue(struct ggml_backend_sched_ring * ring) {
++    while (ring->n_issued < ring->items.size() && ring->n_issued < ring->n_consumed + ring->n_slots) {
++        const int slot = ring->n_issued % ring->n_slots;
++        ggml_backend_sched_ring_item & it = ring->items[ring->n_issued++];
++        it.cpy->data   = (char *) ggml_backend_buffer_get_base(ring->buffer) + slot*ring->slot_size;
++        it.cpy->buffer = ring->buffer;
++        ggml_backend_event_wait(ring->backend, ring->done[slot]);
++        ggml_backend_tensor_set_async(ring->backend, it.cpy, it.src->data, 0, ggml_nbytes(it.src));
++        ggml_backend_event_record(ring->ready[slot], ring->backend);
++    }
++}
++
++// returns false if this graph does not use the ring
++static bool ggml_backend_sched_ring_begin(ggml_backend_sched_t sched) {
++    struct ggml_backend_sched_ring * ring = sched->ring;
++    if (ring == NULL || ring->failed || sched->n_copies != 1 || sched->callback_eval != NULL) {
++        return false;
++    }
++
++    ring->items.clear();
++    ring->n_issued   = 0;
++    ring->n_consumed = 0;
++    size_t size = 0;
++    int backend_id = -1;
++    for (int i = 0; i < sched->n_splits; i++) {
++        struct ggml_backend_sched_split * split = &sched->splits[i];
++        int n_split = 0;
++        for (int j = 0; j < split->n_inputs; j++) {
++            struct ggml_tensor * src = split->inputs[j].tensor;
++            if (!ggml_backend_sched_is_host_weight(src) || !ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[j])) {
++                continue;
++            }
++            struct ggml_tensor * cpy = ggml_backend_sched_split_input_copy(sched, split, j);
++            const struct ggml_tensor * node = split->graph.n_nodes > 0 ? split->graph.nodes[0] : NULL;
++            if (node == NULL || node->op != GGML_OP_MUL_MAT_ID || node->src[0] != cpy || node->src[2]->ne[1] < GGML_SCHED_RING_MIN_BATCH) {
++                continue; // copied the usual way
++            }
++            // one device only, and no views: a view of the copy keeps the old address
++            bool ok = (backend_id == -1 || backend_id == split->backend_id) && src->view_src == NULL && cpy->view_src == NULL && ++n_split < ring->n_slots;
++            for (int k = 0; k < split->graph.n_nodes && ok; k++) {
++                ok = split->graph.nodes[k]->view_src != cpy;
++            }
++            if (!ok) {
++                ring->items.clear();
++                return false;
++            }
++            backend_id = split->backend_id;
++            size = std::max(size, ggml_backend_buft_get_alloc_size(sched->bufts[backend_id], src));
++            ring->items.push_back({ i, src, cpy, cpy->data, cpy->buffer });
++        }
++    }
++    if (ring->items.size() < 2) {
++        ring->items.clear();
++        return false;
++    }
++
++    if (ring->backend == NULL) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[backend_id]);
++        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            ring->backend = ggml_backend_dev_init(dev, NULL);
++        }
++        bool ok = ring->backend != NULL && ring->backend->iface.set_tensor_async != NULL && ring->backend->iface.event_wait != NULL;
++        for (int i = 0; i < ring->n_slots && ok; i++) {
++            ring->ready[i] = ggml_backend_event_new(dev);
++            ring->done[i]  = ggml_backend_event_new(dev);
++            ok = ring->ready[i] != NULL && ring->done[i] != NULL;
++        }
++        ring->backend_id = backend_id;
++        ring->failed     = !ok;
++    }
++    if (!ring->failed && size > ring->slot_size) {
++        const size_t align = std::max<size_t>(4096, ggml_backend_buft_get_alignment(sched->bufts[backend_id]));
++        ggml_backend_synchronize(ring->backend);
++        ggml_backend_synchronize(sched->backends[backend_id]);
++        ggml_backend_buffer_free(ring->buffer);
++        ring->slot_size = GGML_PAD(size, align);
++        ring->buffer    = ggml_backend_buft_alloc_buffer(sched->bufts[backend_id], ring->slot_size*ring->n_slots);
++        ring->failed    = ring->buffer == NULL;
++        if (!ring->failed) {
++            ggml_backend_buffer_set_usage(ring->buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++            GGML_LOG_WARN("%s: %d buffers of %.1f MiB for %zu host weights\n", __func__, ring->n_slots, ring->slot_size/1048576.0, ring->items.size());
++        }
++    }
++    if (ring->failed || ring->backend_id != backend_id) {
++        GGML_LOG_WARN("%s: weight ring not available\n", __func__);
++        ring->items.clear();
++        return false;
++    }
++
++    ggml_backend_sched_ring_issue(ring);
++    return true;
++}
++
++static void ggml_backend_sched_ring_end(ggml_backend_sched_t sched) {
++    // the graph can be reused, give the copies their own memory back
++    for (ggml_backend_sched_ring_item & it : sched->ring->items) {
++        it.cpy->data   = it.data;
++        it.cpy->buffer = it.buffer;
++    }
++    sched->ring->items.clear();
++}
++
++static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched, bool use_ring) {
+     GGML_ASSERT(sched);
++    struct ggml_backend_sched_ring * ring = use_ring ? sched->ring : NULL;
++    const int64_t t_graph = ggml_time_us();
++    int n_cpu = 0;
++    for (int64_t & t : g_prof.cur) { t = 0; }
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
+@@ -2383,6 +2544,9 @@
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const bool is_cpu = split_backend_id == sched->n_backends - 1;
++        n_cpu += is_cpu;
++        const int64_t t0 = ggml_time_us();
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -2394,6 +2558,7 @@
+             }
+         }
+ 
++        const int64_t t1 = ggml_time_us();
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         bool host_read_pending = false;
+@@ -2410,13 +2575,21 @@
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+         ggml_backend_sched_prefetch_inputs(sched, split_id);
++        size_t ring_end = ring != NULL ? ring->n_consumed : 0;
++        while (ring != NULL && ring_end < ring->items.size() && ring->items[ring_end].split_id == split_id) {
++            ggml_backend_event_wait(split_backend, ring->ready[ring_end++ % ring->n_slots]);
++        }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++            if (ring != NULL && ggml_backend_sched_split_input_copy(sched, split, input_id)->buffer == ring->buffer) {
++                continue;
++            }
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, input_id);
+             }
+         }
+ 
++        const int64_t t2 = ggml_time_us();
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+@@ -2456,12 +2629,37 @@
+             }
+         }
+ 
++        g_prof.cur[4] += t1 - t0;
++        g_prof.cur[is_cpu ? 0 : 1] += t2 - t1;
++        g_prof.cur[is_cpu ? 2 : 3] += ggml_time_us() - t2;
++
++        if (ring != NULL && ring_end > ring->n_consumed) {
++            for (; ring->n_consumed < ring_end; ring->n_consumed++) {
++                ggml_backend_event_record(ring->done[ring->n_consumed % ring->n_slots], split_backend);
++            }
++            ggml_backend_sched_ring_issue(ring);
++        }
++
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
+         prev_backend_id = split_backend_id;
++    }
++
++    if (g_prof.on && n_cpu >= 20) {
++        for (int i = 0; i < 5; i++) { g_prof.sum[i] += g_prof.cur[i]; }
++        g_prof.sum[5] += ggml_time_us() - t_graph;
++        g_prof.n_cpu   += n_cpu;
++        g_prof.n_split += sched->n_splits;
++        if (++g_prof.n % 64 == 0) {
++            const double k = 1.0/(1000.0*64);
++            GGML_LOG_WARN("sched_prof: %d graphs, %d splits, %d cpu | ms per graph: total %.2f, in_cpu %.2f, in_gpu %.2f, run_cpu %.2f, launch_gpu %.2f, sync %.2f\n",
++                g_prof.n, g_prof.n_split/64, g_prof.n_cpu/64, g_prof.sum[5]*k, g_prof.sum[0]*k, g_prof.sum[1]*k, g_prof.sum[2]*k, g_prof.sum[3]*k, g_prof.sum[4]*k);
++            for (int64_t & t : g_prof.sum) { t = 0; }
++            g_prof.n_cpu = g_prof.n_split = 0;
++        }
+     }
+ 
+     return GGML_STATUS_SUCCESS;
+@@ -2552,6 +2750,13 @@
+ #ifdef GGML_SCHED_NO_REALLOC
+     sched->debug_realloc = 1;
+ #endif
++    const char * GGML_SCHED_WEIGHT_RING = getenv("GGML_SCHED_WEIGHT_RING");
++    const int n_ring = GGML_SCHED_WEIGHT_RING ? std::min(atoi(GGML_SCHED_WEIGHT_RING), GGML_SCHED_RING_MAX) : 0;
++    if (n_ring >= 2) {
++        sched->ring = new ggml_backend_sched_ring {};
++        sched->ring->n_slots = n_ring;
++    }
++
+     const char * GGML_SCHED_DEBUG_REALLOC = getenv("GGML_SCHED_DEBUG_REALLOC");
+     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
+ 
+@@ -2604,6 +2809,7 @@
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+     }
++    ggml_backend_sched_ring_free(sched->ring);
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+@@ -2734,7 +2940,12 @@
+         }
+     }
+ 
+-    return ggml_backend_sched_compute_splits(sched);
++    const bool use_ring = ggml_backend_sched_ring_begin(sched);
++    enum ggml_status status = ggml_backend_sched_compute_splits(sched, use_ring);
++    if (use_ring) {
++        ggml_backend_sched_ring_end(sched);
++    }
++    return status;
+ }
+ 
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -29,6 +29,7 @@
+     llama-kv-cache-dsv4.cpp
+     llama-memory.cpp
+     llama-moe-cache.cpp
++    llama-hot-experts.cpp
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -579,6 +579,11 @@
+     { LLM_TENSOR_FFN_GATE_UP_EXPS,                       "blk.%d.ffn_gate_up_exps" },
+     { LLM_TENSOR_FFN_DOWN_EXPS,                          "blk.%d.ffn_down_exps" },
+     { LLM_TENSOR_FFN_UP_EXPS,                            "blk.%d.ffn_up_exps" },
++    { LLM_TENSOR_FFN_DOWN_HOTX,                          "blk.%d.ffn_down_hotx" },
++    { LLM_TENSOR_FFN_GATE_HOTX,                          "blk.%d.ffn_gate_hotx" },
++    { LLM_TENSOR_FFN_UP_HOTX,                            "blk.%d.ffn_up_hotx" },
++    { LLM_TENSOR_FFN_HOT_MAP,                            "blk.%d.ffn_hot_map" },
++    { LLM_TENSOR_FFN_COLD_MAP,                           "blk.%d.ffn_cold_map" },
+     { LLM_TENSOR_ATTN_POST_NORM,                         "blk.%d.post_attention_norm" },
+     { LLM_TENSOR_ATTN_Q_NORM,                            "blk.%d.attn_q_norm" },
+     { LLM_TENSOR_ATTN_K_NORM,                            "blk.%d.attn_k_norm" },
+@@ -1238,6 +1243,11 @@
+     {LLM_TENSOR_FFN_GATE_EXPS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_FFN_UP_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_FFN_GATE_UP_EXPS,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_DOWN_HOTX,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GATE_HOTX,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_UP_HOTX,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_HOT_MAP,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_COLD_MAP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_FFN_DOWN_CHEXPS,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_FFN_GATE_CHEXPS,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_FFN_UP_CHEXPS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -621,6 +621,11 @@
+     LLM_TENSOR_FFN_GATE_EXPS,
+     LLM_TENSOR_FFN_UP_EXPS,
+     LLM_TENSOR_FFN_GATE_UP_EXPS,
++    LLM_TENSOR_FFN_DOWN_HOTX, // hot experts, kept on the device, see llama-hot-experts.h
++    LLM_TENSOR_FFN_GATE_HOTX,
++    LLM_TENSOR_FFN_UP_HOTX,
++    LLM_TENSOR_FFN_HOT_MAP,
++    LLM_TENSOR_FFN_COLD_MAP,
+     LLM_TENSOR_FFN_DOWN_SHEXP,
+     LLM_TENSOR_FFN_GATE_SHEXP,
+     LLM_TENSOR_FFN_UP_SHEXP,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1173,12 +1173,36 @@
+             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+ }
+ 
++// where a generation step goes: main = the model with the hot experts, other = the draft context
++struct step_prof {
++    bool on = getenv("GGML_SCHED_PROF") != nullptr;
++    const void * main = nullptr;
++    int64_t t_last = 0, wall = 0, prep = 0, comp = 0, hot = 0, sync_main = 0, dec_main = 0;
++    int64_t prep_o = 0, comp_o = 0, sync_o = 0, dec_o = 0;
++    int n = 0, n_o = 0, n_dec_o = 0;
++    void step(const void * ctx) {
++        const int64_t t = ggml_time_us();
++        if (main == nullptr) { main = ctx; }
++        if (t_last > 0) { wall += t - t_last; }
++        t_last = t;
++        if (++n % 64 != 0) { return; }
++        const double k = 1.0/(1000.0*64);
++        LLAMA_LOG_WARN("step_prof: ms per step: wall %.2f | main: decode %.2f (prep %.2f, compute %.2f, exchange %.2f), sync %.2f | draft: %.2f decodes, %.2f ubatches, decode %.2f (prep %.2f, compute %.2f), sync %.2f\n",
++            wall*k, dec_main*k, prep*k, comp*k, hot*k, sync_main*k, n_dec_o/64.0, n_o/64.0, dec_o*k, prep_o*k, comp_o*k, sync_o*k);
++        wall = prep = comp = hot = sync_main = dec_main = prep_o = comp_o = sync_o = dec_o = 0;
++        n_o = n_dec_o = 0;
++    }
++};
++static step_prof g_step;
++
+ void llama_context::synchronize() {
+     if (!sched) {
+         return;
+     }
+ 
++    const int64_t t_sync = ggml_time_us();
+     ggml_backend_sched_synchronize(sched.get());
++    if (g_step.on && g_step.main) { (g_step.main == this ? g_step.sync_main : g_step.sync_o) += ggml_time_us() - t_sync; }
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+@@ -2097,6 +2121,7 @@
+ }
+ 
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    const int64_t t_p0 = ggml_time_us();
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+@@ -2162,11 +2187,25 @@
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const int64_t t_p1 = ggml_time_us();
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    const int64_t t_p2 = ggml_time_us();
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+         return nullptr;
++    }
++    if (g_step.on && res->t_hot_ids.empty()) { g_step.prep_o += t_p1 - t_p0; g_step.comp_o += t_p2 - t_p1; g_step.n_o++; }
++
++    if (!res->t_hot_ids.empty()) {
++        if (!hot_experts) {
++            hot_experts = std::make_unique<llama_hot_experts>(model);
++        }
++        hot_experts->update(sched.get(), res->t_hot_ids, ubatch.n_tokens);
++        if (g_step.on && ubatch.n_tokens <= 8) {
++            g_step.prep += t_p1 - t_p0; g_step.comp += t_p2 - t_p1; g_step.hot += ggml_time_us() - t_p2;
++            g_step.step(this);
++        }
+     }
+ 
+     ret = GGML_STATUS_SUCCESS;
+@@ -2438,6 +2477,10 @@
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    struct dec_timer { // the time of the whole call
++        const void * ctx; int64_t t0 = ggml_time_us();
++        ~dec_timer() { if (g_step.on && g_step.main) { if (g_step.main == ctx) { g_step.dec_main += ggml_time_us() - t0; } else { g_step.dec_o += ggml_time_us() - t0; g_step.n_dec_o++; } } }
++    } dec_timer { this };
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+@@ -3525,8 +3568,10 @@
+         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+-                GGML_ASSERT(id >= 0 && id < n_expert);
+-                st.used[id] = true;
++                GGML_ASSERT(id >= -1 && id < n_expert);
++                if (id >= 0) { // -1: computed by another part of the layer, see llama-hot-experts.h
++                    st.used[id] = true;
++                }
+             }
+         }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -8,6 +8,7 @@
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+ #include "llama-moe-cache.h"
++#include "llama-hot-experts.h"
+ 
+ #include "ggml-cpp.h"
+ #include "ggml-opt.h"
+@@ -368,6 +369,8 @@
+ 
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
++
++    std::unique_ptr<llama_hot_experts> hot_experts; // created by the first ubatch of a model split by hot experts
+ 
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1645,6 +1645,7 @@
+     t_candidates.clear();
+     t_sampling_all.clear();
+     t_moe_ids.clear();
++    t_hot_ids.clear();
+ 
+     params = {};
+ 
+@@ -2628,6 +2629,25 @@
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+ 
++    // a layer split by hot experts: each part computes its experts, the ids of the others are -1 and give zero
++    // the map of the hot ones is in host memory, so the scheduler starts a split there: the inputs of the cold ones are read before it runs
++    const llama_layer * hot = il >= 0 && model.layers[il].ffn_down_hotx != nullptr && model.layers[il].ffn_down_exps == down_exps ? &model.layers[il] : nullptr;
++    ggml_tensor * hot_ids  = nullptr;
++    ggml_tensor * cold_ids = nullptr;
++    if (hot != nullptr) {
++        GGML_ASSERT(cache.slots == nullptr && loras->empty() && gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr);
++        ggml_tensor * ids = ggml_cont(ctx0, selected_experts);
++        ggml_set_output(ids);
++        res->t_hot_ids.emplace_back(il, ids);
++
++        ggml_tensor * flat = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
++        cold_ids = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, hot->ffn_cold_map, flat), ids->ne[0], ids->ne[1]);
++        ggml_build_forward_expand(gf, cold_ids);
++        hot_ids  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, hot->ffn_hot_map,  flat), ids->ne[0], ids->ne[1]);
++        ggml_build_forward_expand(gf, hot_ids);
++        cb(hot_ids, "ffn_moe_hot_ids", il);
++    }
++
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+     if (weight_before_ffn) {
+@@ -2788,12 +2808,27 @@
+         return experts;
+     };
+ 
+-    ggml_tensor * experts = cache.slots == nullptr ?
++    ggml_tensor * experts = nullptr;
++    if (hot != nullptr) {
++        ggml_tensor * const cold[3] = { up_exps, gate_exps, down_exps };
++        up_exps   = hot->ffn_up_hotx;
++        gate_exps = hot->ffn_gate_hotx;
++        down_exps = hot->ffn_down_hotx;
++        experts = build_experts(cur, hot_ids, nullptr, true);
++        ggml_build_forward_expand(gf, experts);
++        up_exps   = cold[0];
++        gate_exps = cold[1];
++        down_exps = cold[2];
++        experts = ggml_add(ctx0, experts, build_experts(cur, cold_ids, nullptr, true));
++        cb(experts, "ffn_moe_down_merged", il);
++    } else {
++        experts = cache.slots == nullptr ?
+         build_experts(cur, selected_experts, nullptr, true) :
+         moe_cache->build_experts(*this, cache, cur, selected_experts,
+                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                 }, &build_experts);
++    }
+ 
+     if (down_exps_b) {
+         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1086,6 +1086,9 @@
+ 
+     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+     std::vector<ggml_tensor *> t_moe_ids;
++
++    // the selected experts of the layers split by hot experts: layer, I32 [n_expert_used, n_tokens]
++    std::vector<std::pair<int, ggml_tensor *>> t_hot_ids;
+ 
+     std::vector<llm_graph_input_ptr> inputs;
+     std::vector<llm_graph_fused_node> fused_nodes;
+diff --git a/src/llama-hot-experts.cpp b/src/llama-hot-experts.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-hot-experts.cpp
+@@ -0,0 +1,387 @@
++#include "llama-hot-experts.h"
++
++#include "llama-impl.h"
++#include "llama-model.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++
++static float env_or(const char * name, float def) {
++    const char * s = getenv(name);
++    return s && *s ? (float) atof(s) : def;
++}
++
++llama_hot_experts::llama_hot_experts(const llama_model & model) : layers(model.layers.size()) {
++    max_swaps = std::max(0, (int) env_or("LLAMA_HOT_SWAPS", 16));
++    margin    = env_or("LLAMA_HOT_MARGIN", 2.0f);
++    direct    = (int) env_or("LLAMA_HOT_DIRECT", 2);
++    check     = env_or("LLAMA_HOT_CHECK", 0) != 0;
++    growth    = std::exp2(1.0f/std::max(1.0f, env_or("LLAMA_HOT_HALF", 256)));
++
++    int n_layer = 0;
++    for (size_t il = 0; il < layers.size(); ++il) {
++        const llama_layer & ml = model.layers[il];
++        if (ml.ffn_down_hotx == nullptr) {
++            continue;
++        }
++        layer & l = layers[il];
++        ggml_tensor * const hot [n_part] = { ml.ffn_gate_hotx, ml.ffn_up_hotx, ml.ffn_down_hotx };
++        ggml_tensor * const cold[n_part] = { ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps };
++        size_t size = 0;
++        for (int i = 0; i < n_part; ++i) {
++            if (!ggml_backend_buffer_is_host(cold[i]->buffer) || hot[i]->nb[2] != cold[i]->nb[2] || hot[i]->type != cold[i]->type) {
++                throw std::runtime_error(format("layer %d: the cold experts must be in host memory, with the layout of the hot ones", (int) il));
++            }
++            l.hot[i]  = hot[i];
++            l.cold[i] = cold[i];
++            size += hot[i]->nb[2];
++        }
++        blob = std::max(blob, size);
++        l.hot_map  = ml.ffn_hot_map;
++        l.cold_map = ml.ffn_cold_map;
++        const int64_t n_expert = ggml_nelements(l.hot_map);
++        l.slot.resize(n_expert);
++        l.row .resize(n_expert);
++        l.score.assign(n_expert, 0.0f);
++        l.hot_id.assign(hot[0]->ne[2], -1);
++        ggml_backend_tensor_get(l.hot_map,  l.slot.data(), 0, ggml_nbytes(l.hot_map));
++        ggml_backend_tensor_get(l.cold_map, l.row .data(), 0, ggml_nbytes(l.cold_map));
++        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
++            GGML_ASSERT((l.slot[e] < 0) != (l.row[e] < 0));
++            if (l.slot[e] >= 0) {
++                l.hot_id.at(l.slot[e]) = e;
++            }
++        }
++        l.busy.assign(n_expert, 0);
++        for (int32_t s = 0; s < (int32_t) l.hot_id.size(); ++s) {
++            if (l.hot_id[s] < 0) {
++                l.free.push_back(s);
++            }
++        }
++        GGML_ASSERT(hot[0]->ne[2] + cold[0]->ne[2] == n_expert + (int64_t) l.free.size());
++        GGML_ASSERT(n_layer == 0 || spare == !l.free.empty());
++        spare = !l.free.empty();
++        n_layer++;
++    }
++    LLAMA_LOG_INFO("%s: %d layers, up to %d swaps per ubatch, margin %.2f, direct = %d, check = %d\n", __func__, n_layer, max_swaps, margin, direct, check);
++}
++
++void llama_hot_experts::print_stats() const {
++    if (n_lookup > 0) {
++        LLAMA_LOG_INFO("llama_hot_experts: %llu ubatches, hit rate = %.2f%% of %llu, %llu swaps, waited %.1f ms, swapped %.1f ms (pcie %.1f, host %.1f, maps %.1f), %llu checked\n",
++            (unsigned long long) n_update, 100.0*n_hit/n_lookup, (unsigned long long) n_lookup, (unsigned long long) n_swap, t_wait/1000.0, t_swap/1000.0, t_pcie/1000.0, t_host/1000.0, t_maps/1000.0, (unsigned long long) n_check);
++    }
++}
++
++llama_hot_experts::~llama_hot_experts() {
++    if (copier) {
++        ggml_backend_synchronize(copier.get());
++    }
++    print_stats();
++}
++
++void llama_hot_experts::update(ggml_backend_sched_t sched, const std::vector<std::pair<int, ggml_tensor *>> & ids, uint32_t n_tokens) {
++    // a fixed set needs no ids: reading them back waits for the device (LLAMA_HOT_STATS=1 reads them for the hit rate)
++    static const bool stats = env_or("LLAMA_HOT_STATS", 0) != 0;
++    if (n_tokens > max_tokens || (max_swaps == 0 && !stats)) {
++        return;
++    }
++    const int64_t t0 = ggml_time_us();
++
++    ggml_backend_t backend = nullptr;
++    for (const auto & [il, t] : ids) {
++        layer & l = layers[il];
++        l.ids.resize(ggml_nelements(t));
++        if (l.ids.empty()) {
++            continue; // no outputs in the last layer
++        }
++        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched, t);
++        GGML_ASSERT(backend == nullptr || backend == b);
++        backend = b;
++        ggml_backend_tensor_get_async(b, t, l.ids.data(), 0, ggml_nbytes(t));
++    }
++    if (backend == nullptr) {
++        return;
++    }
++    // the CPU part of the graph is done when the graph returns, this waits for the device
++    ggml_backend_synchronize(backend);
++    const int64_t t1 = ggml_time_us();
++    t_wait += t1 - t0;
++    n_update++;
++
++    if (spare) {
++        finish_moves();
++    }
++
++    inc *= std::pow(growth, (float) n_tokens);
++
++    std::vector<swap> swaps;
++    std::vector<int32_t> cand;
++    std::vector<int32_t> hot;
++    for (const auto & it : ids) {
++        layer & l = layers[it.first];
++        cand.clear();
++        for (int32_t e : l.ids) {
++            GGML_ASSERT(e >= 0 && e < (int32_t) l.slot.size());
++            n_lookup++;
++            n_hit += l.slot[e] >= 0;
++            l.score[e] += inc;
++            if (l.slot[e] < 0 && !l.busy[e]) {
++                cand.push_back(e);
++            }
++        }
++        if (max_swaps == 0 || cand.empty()) {
++            continue;
++        }
++        // only the experts used now can have moved ahead
++        std::sort(cand.begin(), cand.end());
++        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
++        std::sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) { return l.score[a] > l.score[b]; });
++        hot = l.hot_id;
++        if (spare) {
++            hot.erase(std::remove_if(hot.begin(), hot.end(), [&](int32_t e) { return e < 0 || l.busy[e]; }), hot.end());
++        }
++        const size_t n = std::min({ cand.size(), hot.size(), spare ? l.free.size() : hot.size() });
++        std::partial_sort(hot.begin(), hot.begin() + n, hot.end(), [&](int32_t a, int32_t b) { return l.score[a] < l.score[b]; });
++        for (size_t i = 0; i < n; ++i) {
++            const float gain = (l.score[cand[i]] - l.score[hot[i]])/inc;
++            if (gain <= margin) {
++                break;
++            }
++            swaps.push_back({ it.first, cand[i], hot[i], gain });
++        }
++    }
++
++    if (inc > 1e18f) {
++        for (layer & l : layers) {
++            for (float & s : l.score) {
++                s /= inc;
++            }
++        }
++        inc = 1.0f;
++    }
++
++    if (!swaps.empty()) {
++        std::sort(swaps.begin(), swaps.end(), [](const swap & a, const swap & b) { return a.gain > b.gain; });
++        if (swaps.size() > (size_t) max_swaps) {
++            swaps.resize(max_swaps);
++        }
++        if (spare) {
++            start_moves(backend, swaps);
++        } else {
++            exchange(backend, swaps);
++        }
++        n_swap += swaps.size();
++        t_swap += ggml_time_us() - t1;
++    }
++
++    if (n_update % 64 == 0) {
++        print_stats(); // totals so far, a killed process does not reach the destructor
++    }
++}
++
++// the device is idle, each swap has its own slot and row
++void llama_hot_experts::set_maps(layer & l, int32_t e) {
++    ggml_backend_tensor_set(l.hot_map,  &l.slot[e], e*sizeof(int32_t), sizeof(int32_t));
++    ggml_backend_tensor_set(l.cold_map, &l.row [e], e*sizeof(int32_t), sizeof(int32_t));
++}
++
++void llama_hot_experts::copy_async(const move & m) {
++    layer & l = layers[m.il];
++    for (int i = 0; i < n_part; ++i) {
++        const size_t size = l.hot[i]->nb[2];
++        uint8_t * row = (uint8_t *) l.cold[i]->data + m.row*size;
++        if (m.phase == 1) {
++            ggml_backend_tensor_set_async(copier.get(), l.hot[i], row, m.slot_in*size, size);
++        } else {
++            ggml_backend_tensor_get_async(copier.get(), l.hot[i], row, m.slot_out*size, size);
++        }
++    }
++}
++
++// no graph runs here: the copies of the last step are done or are waited for, then the maps change
++void llama_hot_experts::finish_moves() {
++    if (moves.empty()) {
++        return;
++    }
++    const int64_t t0 = ggml_time_us();
++    ggml_backend_synchronize(copier.get());
++    const int64_t t1 = ggml_time_us();
++    t_pcie += t1 - t0;
++
++    if (check) {
++        std::vector<uint8_t> have;
++        for (const move & m : moves) {
++            for (int i = 0; i < n_part; ++i) {
++                const ggml_tensor * t = layers[m.il].hot[i];
++                have.resize(t->nb[2]);
++                ggml_backend_tensor_get(t, have.data(), (m.phase == 1 ? m.slot_in : m.slot_out)*t->nb[2], t->nb[2]);
++                if (memcmp(have.data(), (const uint8_t *) layers[m.il].cold[i]->data + m.row*t->nb[2], t->nb[2]) != 0) {
++                    throw std::runtime_error("hot experts: the bytes differ after the copy");
++                }
++            }
++            n_check++;
++        }
++    }
++
++    std::vector<move> next;
++    for (move m : moves) {
++        layer & l = layers[m.il];
++        if (m.phase == 1) {
++            l.slot[m.in] = m.slot_in;
++            l.row [m.in] = -1;
++            l.hot_id[m.slot_in] = m.in;
++            l.busy[m.in] = 0;
++            set_maps(l, m.in);
++            m.phase = 2;
++            copy_async(m);
++            next.push_back(m);
++        } else {
++            l.slot[m.out] = -1;
++            l.row [m.out] = m.row;
++            l.hot_id[m.slot_out] = -1;
++            l.busy[m.out] = 0;
++            l.free.push_back(m.slot_out);
++            set_maps(l, m.out);
++        }
++    }
++    moves = std::move(next);
++    t_maps += ggml_time_us() - t1;
++    t_swap += ggml_time_us() - t0;
++}
++
++void llama_hot_experts::start_moves(ggml_backend_t backend, const std::vector<swap> & swaps) {
++    if (!copier) {
++        copier.reset(ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr));
++        GGML_ASSERT(copier);
++    }
++    const int64_t t0 = ggml_time_us();
++    for (const swap & s : swaps) {
++        layer & l = layers[s.il];
++        GGML_ASSERT(!l.free.empty() && !l.busy[s.in] && !l.busy[s.out] && l.row[s.in] >= 0 && l.slot[s.out] >= 0);
++        const move m = { s.il, s.in, s.out, l.free.back(), l.slot[s.out], l.row[s.in], 1 };
++        l.free.pop_back();
++        l.busy[s.in] = l.busy[s.out] = 1;
++        copy_async(m);
++        moves.push_back(m);
++    }
++    t_host += ggml_time_us() - t0;
++}
++
++void llama_hot_experts::exchange(ggml_backend_t backend, const std::vector<swap> & swaps) {
++    if (!staging) {
++        if (direct) {
++            ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
++            ctx_staging.reset(ggml_init(params));
++            t_staging = ggml_new_tensor_1d(ctx_staging.get(), GGML_TYPE_I8, blob*max_swaps);
++            staging.reset(ggml_backend_alloc_ctx_tensors(ctx_staging.get(), backend));
++        } else {
++            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
++            staging.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), blob*max_swaps));
++        }
++        if (!staging) {
++            throw std::runtime_error("failed to allocate the staging buffer of the hot experts");
++        }
++    }
++    // offsets in the staging buffer
++    uint8_t * base = direct ? nullptr : (uint8_t *) ggml_backend_buffer_get_base(staging.get());
++
++    auto each = [&](auto && fn) {
++        size_t p = 0;
++        for (const swap & s : swaps) {
++            const layer & l = layers[s.il];
++            for (int i = 0; i < n_part; ++i) {
++                const size_t size = l.hot[i]->nb[2];
++                fn(l.hot[i], l.slot[s.out]*size, (uint8_t *) l.cold[i]->data + l.row[s.in]*size, p, size);
++                p += size;
++            }
++        }
++    };
++
++    // what the slots and the rows have to hold after the exchange
++    std::vector<uint8_t> want_slot;
++    std::vector<uint8_t> want_row;
++    if (check) {
++        want_slot.resize(blob*swaps.size());
++        want_row .resize(blob*swaps.size());
++        each([&](ggml_tensor * hot, size_t offs, uint8_t * row, size_t tmp, size_t size) {
++            memcpy(want_slot.data() + tmp, row, size);
++            ggml_backend_tensor_get(hot, want_row.data() + tmp, offs, size);
++        });
++    }
++
++    const int64_t t0 = ggml_time_us();
++    int64_t t1;
++    // the copies of a backend run in order
++    if (direct) {
++        // host row -> staging, slot -> host row, staging -> slot
++        each([&](ggml_tensor *, size_t, uint8_t * row, size_t tmp, size_t size) {
++            ggml_backend_tensor_set_async(backend, t_staging, row, tmp, size);
++        });
++        ggml_init_params params = { 2*n_part*swaps.size()*ggml_tensor_overhead(), nullptr, true };
++        ggml_context_ptr ctx { ggml_init(params) };
++        if (direct == 2) { // a change of the direction costs about as much as the copy of one part
++            each([&](ggml_tensor * hot, size_t offs, uint8_t * row, size_t, size_t size) {
++                ggml_backend_tensor_get_async(backend, hot, row, offs, size);
++            });
++        }
++        each([&](ggml_tensor * hot, size_t offs, uint8_t * row, size_t tmp, size_t size) {
++            if (direct != 2) {
++                ggml_backend_tensor_get_async(backend, hot, row, offs, size);
++            }
++            ggml_tensor * dst = ggml_view_1d(ctx.get(), hot, hot->ne[0]*hot->ne[1], offs);
++            ggml_tensor * src = ggml_new_tensor_1d(ctx.get(), hot->type, hot->ne[0]*hot->ne[1]);
++            GGML_ASSERT(ggml_nbytes(dst) == size && ggml_nbytes(src) == size);
++            GGML_ASSERT(ggml_backend_view_init(dst) == GGML_STATUS_SUCCESS);
++            GGML_ASSERT(ggml_backend_tensor_alloc(staging.get(), src, (uint8_t *) t_staging->data + tmp) == GGML_STATUS_SUCCESS);
++            ggml_backend_tensor_copy_async(backend, backend, src, dst);
++        });
++        // the CPU reads the rows in the next graph
++        ggml_backend_synchronize(backend);
++        t1 = ggml_time_us();
++    } else {
++        // the hot expert is read before its slot is written
++        each([&](ggml_tensor * hot, size_t offs, uint8_t * row, size_t tmp, size_t size) {
++            ggml_backend_tensor_get_async(backend, hot, base + tmp, offs, size);
++            ggml_backend_tensor_set_async(backend, hot, row, offs, size);
++        });
++        ggml_backend_synchronize(backend);
++        t1 = ggml_time_us();
++        each([&](ggml_tensor *, size_t, uint8_t * row, size_t tmp, size_t size) {
++            memcpy(row, base + tmp, size);
++        });
++    }
++    const int64_t t2 = ggml_time_us();
++
++    if (check) {
++        std::vector<uint8_t> have(blob);
++        each([&](ggml_tensor * hot, size_t offs, uint8_t * row, size_t tmp, size_t size) {
++            ggml_backend_tensor_get(hot, have.data(), offs, size);
++            if (memcmp(have.data(), want_slot.data() + tmp, size) != 0 || memcmp(row, want_row.data() + tmp, size) != 0) {
++                throw std::runtime_error("hot experts: the bytes differ after the exchange");
++            }
++        });
++        n_check += swaps.size();
++    }
++
++    for (const swap & s : swaps) {
++        layer & l = layers[s.il];
++        const int32_t slot = l.slot[s.out];
++        const int32_t row  = l.row [s.in];
++        l.slot[s.in]  = slot;
++        l.row [s.in]  = -1;
++        l.slot[s.out] = -1;
++        l.row [s.out] = row;
++        l.hot_id[slot] = s.in;
++        for (int32_t e : { s.in, s.out }) {
++            ggml_backend_tensor_set(l.hot_map,  &l.slot[e], e*sizeof(int32_t), sizeof(int32_t));
++            ggml_backend_tensor_set(l.cold_map, &l.row [e], e*sizeof(int32_t), sizeof(int32_t));
++        }
++    }
++    t_pcie += t1 - t0;
++    t_host += t2 - t1;
++    t_maps += ggml_time_us() - t2;
++}
+diff --git a/src/llama-hot-experts.h b/src/llama-hot-experts.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-hot-experts.h
+@@ -0,0 +1,79 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++struct llama_model;
++
++// Each layer has a fixed number of hot experts in device memory (ffn_*_hotx) and the others in host memory (ffn_*_exps).
++// Every expert is in one place only. The device computes the hot ones, the CPU the cold ones.
++// After a small ubatch the cold experts that were used more than the least used hot ones of their layer change places with them.
++//
++// environment: LLAMA_HOT_SWAPS   swaps per ubatch at most, 0 = the set does not change (default 16)
++//              LLAMA_HOT_MARGIN  uses that a cold expert must be ahead by (default 2)
++//              LLAMA_HOT_HALF    tokens after which a use counts half (default 256)
++//              LLAMA_HOT_DIRECT  0 = the evicted experts pass through a staging buffer in host memory
++//                                1 = the device writes them into their rows, part by part, 2 = all parts of one direction at once (default 2)
++//              LLAMA_HOT_CHECK   1 = compare the bytes of every exchanged expert, slow
++struct llama_hot_experts {
++    explicit llama_hot_experts(const llama_model & model);
++    ~llama_hot_experts();
++
++    // ids: the selected experts of the layers, computed by sched
++    void update(ggml_backend_sched_t sched, const std::vector<std::pair<int, ggml_tensor *>> & ids, uint32_t n_tokens);
++
++private:
++    static constexpr int n_part = 3;
++    static constexpr uint32_t max_tokens = 8; // larger ubatches read the prompt
++
++    struct layer {
++        ggml_tensor * hot [n_part] = {};
++        ggml_tensor * cold[n_part] = {};
++        ggml_tensor * hot_map  = nullptr;
++        ggml_tensor * cold_map = nullptr;
++        std::vector<int32_t> slot;  // [n_expert] hot slot, -1 if cold
++        std::vector<int32_t> row;   // [n_expert] cold row, -1 if hot
++        std::vector<int32_t> hot_id; // [n_hot] expert in the slot
++        std::vector<float>   score; // [n_expert] decayed uses, in units of inc
++        std::vector<int32_t> ids;
++        std::vector<int32_t> free;  // slots without an expert
++        std::vector<uint8_t> busy;  // [n_expert] takes part in an exchange
++    };
++
++    struct swap { int il; int32_t in; int32_t out; float gain; };
++
++    // an exchange beside the computation: in -> free slot, then out -> the row that in had
++    struct move { int il; int32_t in; int32_t out; int32_t slot_in; int32_t slot_out; int32_t row; int phase; };
++
++    void print_stats() const;
++    void exchange(ggml_backend_t backend, const std::vector<swap> & swaps);
++
++    void set_maps(layer & l, int32_t e);
++    void copy_async(const move & m);
++    void finish_moves();
++    void start_moves(ggml_backend_t backend, const std::vector<swap> & swaps);
++
++    std::vector<layer> layers;
++    ggml_backend_ptr  copier; // its own stream, so the copies run beside the graphs
++    std::vector<move> moves;  // copies in flight
++    bool spare = false;       // every layer has free slots and rows
++    ggml_backend_buffer_ptr staging; // host memory, or device memory if direct
++    ggml_context_ptr        ctx_staging;
++    ggml_tensor *           t_staging = nullptr;
++    size_t blob = 0; // bytes of the largest expert
++
++    int   max_swaps = 16;
++    int   direct    = 2;     // the device writes the evicted expert into its host row, no copy by the CPU
++    bool  check     = false; // compare the bytes of the exchanged experts
++    float margin    = 2.0f;
++    float growth    = 1.0f; // of inc per token
++    float inc       = 1.0f;
++
++    uint64_t n_check = 0, n_lookup = 0, n_hit = 0, n_swap = 0, n_update = 0;
++    int64_t  t_wait = 0, t_swap = 0;
++    int64_t  t_pcie = 0, t_host = 0, t_maps = 0; // parts of t_swap
++};
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -370,6 +370,14 @@
+     struct ggml_tensor * ffn_down_exps     = nullptr;
+     struct ggml_tensor * ffn_up_exps       = nullptr;
+     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
++
++    // hot experts: the *_exps tensors only have the others, see llama-hot-experts.h
++    struct ggml_tensor * ffn_gate_hotx     = nullptr;
++    struct ggml_tensor * ffn_down_hotx     = nullptr;
++    struct ggml_tensor * ffn_up_hotx       = nullptr;
++    struct ggml_tensor * ffn_hot_map       = nullptr; // I32 [1, n_expert] expert -> hot slot, -1 for the cold ones, in host memory
++    struct ggml_tensor * ffn_cold_map      = nullptr; // I32 [1, n_expert] expert -> cold row, -1 for the hot ones
++
+     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
+     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
+     struct ggml_tensor * ffn_down_exps_b   = nullptr;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -324,8 +324,23 @@
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++
++        // a model split by hot experts has the hot ones in their own tensors
++        const ggml_tensor * hot_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_HOTX, "weight", il).str().c_str());
++        const int64_t n_hot = hot_meta ? hot_meta->ne[2] : 0;
++        // the cold tensor can have rows to spare for the exchange
++        const ggml_tensor * cold_meta = n_hot > 0 ? ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il).str().c_str()) : nullptr;
++        const int64_t n_cold = cold_meta ? cold_meta->ne[2] : n_expert;
++        GGML_ASSERT(n_hot + n_cold >= n_expert);
++        if (n_hot > 0) {
++            layer.ffn_down_hotx = create_tensor(tn(LLM_TENSOR_FFN_DOWN_HOTX, "weight", il), { n_ff_exp, n_embd, n_hot }, flags);
++            layer.ffn_gate_hotx = create_tensor(tn(LLM_TENSOR_FFN_GATE_HOTX, "weight", il), { n_embd, n_ff_exp, n_hot }, flags);
++            layer.ffn_up_hotx   = create_tensor(tn(LLM_TENSOR_FFN_UP_HOTX,   "weight", il), { n_embd, n_ff_exp, n_hot }, flags);
++            layer.ffn_hot_map   = create_tensor(tn(LLM_TENSOR_FFN_HOT_MAP,   "weight", il), { 1, n_expert }, flags);
++            layer.ffn_cold_map  = create_tensor(tn(LLM_TENSOR_FFN_COLD_MAP,  "weight", il), { 1, n_expert }, flags);
++        }
++        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_cold }, flags);
++        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_cold, flags);
+ 
+         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);

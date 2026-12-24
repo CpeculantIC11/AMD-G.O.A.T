@@ -8,9 +8,27 @@ the scripts used to measure it, and all the measured numbers.
 
 **Not affiliated with AMD.** "AMD" and "Radeon" are trademarks of Advanced Micro Devices, Inc.
 
+## v0.3.0 · 62% faster steady generation on hard tasks
+
+[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.0/AMD-GOAT-v0.3.0-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.0/SHA256SUMS.txt)
+
+RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, 35B MoE model. Tokens per second:
+
+| | v0.2.0 | v0.3.0 | Change |
+|---|---:|---:|---:|
+| **Hard questions, steady (90% of the time not slower)** | 31.2 | **50.7** | **+62%** |
+| Hard questions, average | 39.0 | **66.1** | +69% |
+| Hard questions, right answers | 22 / 32 | 22 / 32 | same |
+| After 64k tokens of context, average | 48.3 | **79.3** | +64% |
+| Editing a 78k-token file, average | 76.2 | **118.2** | +55% |
+
+**Start.cmd** is for chat, code and agents, **Start-Rewrite.cmd** is for editing large files. The first start prepares a second model file, about 25 GB, once. v0.2.0 shipped only the file editing mode; in the other rows its server ran with our MTP profile.
+
+See [all numbers, method and limits](docs/v0.3.0.md) and the [source patch](build/hot-experts/goat-b13502.patch).
+
 ## v0.2.0 · File rewriting on RX 6800 XT
 
-[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/AMD-GOAT-v0.2.0-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/SHA256SUMS.txt)
+[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/AMD-GOAT-v0.2.0-win64-gfx1030.zip) · [Setup](https://github.com/CpeculantIC11/AMD-G.O.A.T/blob/v0.2.0/portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/SHA256SUMS.txt)
 
 Extract the ZIP, supply the two model shards and projector, then double-click **Start-Rewrite.cmd**. The local endpoint is `http://127.0.0.1:8080/v1`. The ZIP contains the server and ROCm runtime. Model weights are separate.
 

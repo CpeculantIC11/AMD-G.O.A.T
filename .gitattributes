@@ -3,3 +3,4 @@
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 build/rdna2/*.patch text eol=lf whitespace=-blank-at-eol
+build/hot-experts/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
