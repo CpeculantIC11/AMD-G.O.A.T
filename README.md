@@ -28,7 +28,7 @@ See [all numbers, method and limits](docs/v0.3.0.md) and the [source patch](buil
 
 ## v0.2.0 · File rewriting on RX 6800 XT
 
-[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/AMD-GOAT-v0.2.0-win64-gfx1030.zip) · [Setup](https://github.com/CpeculantIC11/AMD-G.O.A.T/blob/v0.2.0/portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/SHA256SUMS.txt)
+[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/AMD-GOAT-v0.2.0-win64-gfx1030.zip) · [Setup](https://github.com/CpeculantIC11/AMD-G.O.A.T/blob/a55cd93/portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.2.0/SHA256SUMS.txt)
 
 Extract the ZIP, supply the two model shards and projector, then double-click **Start-Rewrite.cmd**. The local endpoint is `http://127.0.0.1:8080/v1`. The ZIP contains the server and ROCm runtime. Model weights are separate.
 
