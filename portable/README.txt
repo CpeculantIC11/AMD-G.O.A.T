@@ -1,4 +1,4 @@
-AMD G.O.A.T v0.3.0 | Windows x64 | Radeon gfx1030
+AMD G.O.A.T v0.3.1 | Windows x64 | Radeon gfx1030
 Tested on one PC: RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, Windows 11.
 Native Zen 3 build. Other CPUs and GPUs are untested.
 
@@ -25,7 +25,15 @@ MEASURED against v0.2.0 on that PC, tokens per second
    After 64k tokens of context, average                       48.3 -> 79.3
    Editing a 78k-token file, average                          76.2 -> 118.2
 v0.2.0 had only the file editing mode; for the other rows its server
-ran with our MTP profile. Your numbers will differ.
+ran with our MTP profile. Measured with v0.3.0, the server files are
+the same. Your numbers will differ.
+
+IF THE SERVER STOPS WHILE LOADING
+   On our PC the fast mode of the card once failed 11 starts in a row.
+   The start file now resets the card and tries again by itself, which
+   takes about a minute. If the fast mode fails twice, the server runs in
+   the ordinary mode: steady speed about 41 tokens per second, not 51.
+   To choose the ordinary mode yourself: set GOAT_ORDINARY=1
 
 GOOD TO KNOW
    Uses up to 15.6 GB of video memory. Close games and other GPU programs.

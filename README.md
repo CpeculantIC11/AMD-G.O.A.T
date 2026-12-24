@@ -10,7 +10,7 @@ the scripts used to measure it, and all the measured numbers.
 
 ## v0.3.0 · 62% faster steady generation on hard tasks
 
-[Download Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.0/AMD-GOAT-v0.3.0-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.0/SHA256SUMS.txt)
+[Download v0.3.1, Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.1/AMD-GOAT-v0.3.1-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.1/SHA256SUMS.txt)
 
 RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, 35B MoE model. Tokens per second:
 
@@ -23,6 +23,8 @@ RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, 35B MoE model. Tokens per second:
 | Editing a 78k-token file, average | 76.2 | **118.2** | +55% |
 
 **Start.cmd** is for chat, code and agents, **Start-Rewrite.cmd** is for editing large files. The first start prepares a second model file, about 25 GB, once. v0.2.0 shipped only the file editing mode; in the other rows its server ran with our MTP profile.
+
+[v0.3.1](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/tag/v0.3.1) has the same server and speed. If the server stops while loading, its start file now resets the card and tries again by itself.
 
 See [all numbers, method and limits](docs/v0.3.0.md) and the [source patch](build/hot-experts/goat-b13502.patch).
 
