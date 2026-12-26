@@ -8,25 +8,23 @@ the scripts used to measure it, and all the measured numbers.
 
 **Not affiliated with AMD.** "AMD" and "Radeon" are trademarks of Advanced Micro Devices, Inc.
 
-## v0.3.0 · 62% faster steady generation on hard tasks
+## v0.4.0 · 18% faster steady generation on hard questions
 
-[Download v0.3.1, Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.1/AMD-GOAT-v0.3.1-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.3.1/SHA256SUMS.txt)
+[Download v0.4.0, Windows x64 · gfx1030](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.4.0/AMD-GOAT-v0.4.0-win64-gfx1030.zip) · [Setup](portable/README.txt) · [SHA-256](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/download/v0.4.0/SHA256SUMS.txt)
 
-RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, 35B MoE model. Tokens per second:
+RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, 35B MoE model. Same model and quantization in both versions. Tokens per second:
 
-| | v0.2.0 | v0.3.0 | Change |
+| | v0.3 | v0.4.0 | Change |
 |---|---:|---:|---:|
-| **Hard questions, steady (90% of the time not slower)** | 31.2 | **50.7** | **+62%** |
-| Hard questions, average | 39.0 | **66.1** | +69% |
-| Hard questions, right answers | 22 / 32 | 22 / 32 | same |
-| After 64k tokens of context, average | 48.3 | **79.3** | +64% |
-| Editing a 78k-token file, average | 76.2 | **118.2** | +55% |
+| **Hard questions, steady (90% of the time not slower)** | 53.0 | **62.4** | **+18%** |
+| Hard questions, average | 67.6 | **78.2** | +16% |
+| Hard questions, right answers | 25 / 32 | 25 / 32 | same |
+| After 64k tokens of context, average | 79.4 | **95.5** | +20% |
+| Editing a file, average, one run each | 117.3 | 118.7 | same |
 
-**Start.cmd** is for chat, code and agents, **Start-Rewrite.cmd** is for editing large files. The first start prepares a second model file, about 25 GB, once. v0.2.0 shipped only the file editing mode; in the other rows its server ran with our MTP profile.
+**Start.cmd** is for chat, code and agents, **Start-Rewrite.cmd** is for editing large files. The first start prepares a second model file, about 25 GB, once. The one from v0.3 fits.
 
-[v0.3.1](https://github.com/CpeculantIC11/AMD-G.O.A.T/releases/tag/v0.3.1) has the same server and speed. If the server stops while loading, its start file now resets the card and tries again by itself.
-
-See [all numbers, method and limits](docs/v0.3.0.md) and the [source patch](build/hot-experts/goat-b13502.patch).
+See [all numbers, method and limits](docs/v0.4.0.md) and the [source patch](build/hot-experts/goat-b13502.patch). Before that: [v0.3.0](docs/v0.3.0.md) raised the steady speed from 31.2 to 50.7.
 
 ## v0.2.0 · File rewriting on RX 6800 XT
 

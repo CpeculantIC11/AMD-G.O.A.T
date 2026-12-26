@@ -1,4 +1,4 @@
-AMD G.O.A.T v0.3.1 | Windows x64 | Radeon gfx1030
+AMD G.O.A.T v0.4.0 | Windows x64 | Radeon gfx1030
 Tested on one PC: RX 6800 XT 16 GB, Ryzen 5 5600, 32 GB RAM, Windows 11.
 Native Zen 3 build. Other CPUs and GPUs are untested.
 
@@ -18,21 +18,27 @@ SETUP
 4. Connect your local client to http://127.0.0.1:8080/v1
    Press Ctrl+C in the server window to stop.
 
-MEASURED against v0.2.0 on that PC, tokens per second
-   Hard questions, steady speed (90% of the time not slower)  31.2 -> 50.7
-   Hard questions, average                                    39.0 -> 66.1
-   Hard questions, right answers                              22 of 32, both
-   After 64k tokens of context, average                       48.3 -> 79.3
-   Editing a 78k-token file, average                          76.2 -> 118.2
-v0.2.0 had only the file editing mode; for the other rows its server
-ran with our MTP profile. Measured with v0.3.0, the server files are
-the same. Your numbers will differ.
+MEASURED with Start.cmd settings against v0.3.0 on that PC, tokens per second
+   Hard questions, steady speed (90% of the time not slower)  53.0 -> 62.4
+   Hard questions, average                                    67.6 -> 78.2
+   Hard questions, right answers                              25 of 32, both
+   After 64k tokens of context, average                       79.4 -> 95.5
+   Long story, average                                        48 -> 62
+v0.3.1 has the same server files as v0.3.0. Start-Rewrite.cmd keeps its
+settings: it is as fast as before. Your numbers will differ.
+
+NEW IN v0.4.0
+   Drafts of 2 to 6 tokens, the length follows what the model accepts.
+   Drafts are sampled and use a shorter vocabulary, the large model still
+   checks every token.
+   Free video memory holds more experts while the model writes.
+   Experts are counted by the faster kernel for up to 7 tokens at once.
 
 IF THE SERVER STOPS WHILE LOADING
    On our PC the fast mode of the card once failed 11 starts in a row.
    The start file now resets the card and tries again by itself, which
    takes about a minute. If the fast mode fails twice, the server runs in
-   the ordinary mode: steady speed about 41 tokens per second, not 51.
+   the ordinary mode, which is slower.
    To choose the ordinary mode yourself: set GOAT_ORDINARY=1
 
 GOOD TO KNOW
@@ -45,4 +51,5 @@ GOOD TO KNOW
 llama.cpp b13502 with source\goat-b13502.patch, ROCm 10.4.0a20261212 nightly.
 Ideas: hot experts in VRAM with live exchange from Strata, loading experts
 beside the computation from Avalon (MIT). No code of theirs is included.
+The patch includes llama.cpp pull request 35431 (MIT).
 https://github.com/CpeculantIC11/AMD-G.O.A.T
